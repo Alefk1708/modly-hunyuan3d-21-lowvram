@@ -171,7 +171,8 @@ class MoEBlock(nn.Module):
             
             # for fp16 and other dtype
             expert_cache = expert_cache.to(expert_out.dtype)
-            expert_cache.scatter_reduce_(0, exp_token_idx.view(-1, 1).repeat(1, x.shape[-1]),
+            # Modly: broadcast read-only indices instead of copying every column.
+            expert_cache.scatter_reduce_(0, exp_token_idx.view(-1, 1).expand(-1, x.shape[-1]),
                                          expert_out, 
                                          reduce='sum')
         return expert_cache

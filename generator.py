@@ -33,6 +33,9 @@ MODEL_FILE = "hunyuan_3d_v2.1.safetensors"
 MODEL_BYTES = 7_365_943_290
 MODEL_SHA256 = "5f21e98a6cb99b13b5e224abaee33929570fff7af2b6a0060001559a04ba9d72"
 CACHE_FORMAT_VERSION = 1
+# Bump when loading, namespace filtering or quantization semantics change.
+# UI, logging and inference-only edits must not invalidate serialized weights.
+CACHE_LOADER_VERSION = 1
 CACHE_DIR_NAME = "_quantized_cache"
 CACHE_MANIFEST_FILE = "manifest.json"
 CACHE_COMPONENT_FILES = {
@@ -96,6 +99,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
         self._shape_pipeline = None
         self._shape_offloader = None
         self._shape_precision = None
+        self._shape_memory_profile = None
         self._rembg_session = None
         self._generation_lock = threading.RLock()
 
@@ -189,7 +193,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
             self._check_cancelled(cancel_event)
 
             self._report(progress_cb, 8, f"Loading full Hunyuan3D 2.1 ({precision.upper()})...")
-            self._ensure_shape_pipeline(precision)
+            self._ensure_shape_pipeline(precision, memory_profile=params.get("memory_profile", "low_memory"))
             self._check_cancelled(cancel_event)
 
             shape_end = 88
@@ -261,18 +265,22 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
         try:
             import psutil
 
-            physical_gb = psutil.virtual_memory().total / 1024**3
+            memory = psutil.virtual_memory()
+            physical_gb = memory.total / 1024**3
+            available_gb = memory.available / 1024**3
             pagefile_gb = psutil.swap_memory().total / 1024**3
-            if physical_gb < 23 and pagefile_gb < 24:
-                raise RuntimeError(
-                    f"Detected {physical_gb:.1f} GB of RAM and {pagefile_gb:.1f} GB of page file. "
-                    "The WinPortable reference requires 24 GB of RAM; on a 16 GB PC, "
-                    "configure a 32-48 GB page file before generating."
-                )
+            # The WinPortable recommendation is not a measured minimum for
+            # this mmap/meta loader. load() runs before precision is selected,
+            # so installed RAM/pagefile sizes cannot determine whether a
+            # particular generation (especially with cached INT8) will fit.
             if physical_gb < 23:
                 print(
-                    f"[Hunyuan3D21] WARNING: {physical_gb:.1f} GB of physical RAM is below the 24 GB minimum; "
-                    f"using a {pagefile_gb:.1f} GB page file. Performance will be lower."
+                    f"[Hunyuan3D21] WARNING: Limited system memory: {physical_gb:.1f} GiB RAM "
+                    f"({available_gb:.1f} GiB available), {pagefile_gb:.1f} GiB page file. "
+                    "Continuing; use INT8 and Low memory mode. First-time quantization can "
+                    "still exhaust memory. If generation fails for insufficient system memory, "
+                    "close other applications and consider increasing the Windows page file. "
+                    "A 32-48 GiB page file is a recommendation, not a startup requirement."
                 )
         except ImportError:
             pass
@@ -325,7 +333,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
                 "mtime_ns": source_stat.st_mtime_ns,
                 "expected_sha256": MODEL_SHA256,
             },
-            "loader_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "loader_version": CACHE_LOADER_VERSION,
             "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
             "runtime": {
                 "mmgp": cls._installed_version("mmgp"),
@@ -484,8 +492,29 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
         cls._atomic_write_json(manifest_path, manifest)
         print(f"[Hunyuan3D21] Reusable {precision.upper()} cache ready at {cache_dir}.")
 
-    def _ensure_shape_pipeline(self, precision: str) -> None:
-        if self._shape_pipeline is not None and self._shape_precision == precision:
+    @staticmethod
+    def _mmgp_budgets(memory_profile: str, free_vram_mb: float = 0) -> dict:
+        """Keep the original budgets unless the user opts into larger blocks.
+
+        MMGP 3.5 can use roughly twice its block budget. Reserve activation
+        space plus 768 MiB for other allocations; cap the experimental increase.
+        This is a conservative estimate, not an OOM guarantee.
+        """
+        budgets = {"*": 360, "transformer": 320, "shape_vae": 480, "conditioner": 360}
+        if memory_profile == "balanced":
+            for name, target, working in (
+                ("transformer", 1200, 2500),
+                ("shape_vae", 960, 3300),
+                ("conditioner", 720, 2500),
+            ):
+                available = max(0, int((free_vram_mb - working - 768) / 2))
+                budgets[name] = max(budgets[name], min(target, available))
+        return budgets
+
+    def _ensure_shape_pipeline(self, precision: str, memory_profile: str = "low_memory") -> None:
+        memory_profile = "balanced" if memory_profile == "balanced" else "low_memory"
+        if (self._shape_pipeline is not None and self._shape_precision == precision
+                and self._shape_memory_profile == memory_profile):
             return
         self._release_shape()
         self._activate_vendor()
@@ -509,6 +538,14 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
                 shape_vae=pipeline.vae,
                 conditioner=pipeline.conditioner,
             )
+            free_vram_mb = 0
+            if memory_profile == "balanced":
+                try:
+                    free_vram_mb = torch.cuda.mem_get_info()[0] / 1024**2
+                except RuntimeError:
+                    print("[Hunyuan3D21] Could not query free VRAM; keeping low-memory budgets.")
+            budgets = self._mmgp_budgets(memory_profile, free_vram_mb)
+            print(f"[Hunyuan3D21] MMGP memory profile: {memory_profile}; budgets: {budgets}")
             manager = offload.profile(
                 modules,
                 profile_no=profile_type.VerylowRAM_LowVRAM,
@@ -517,7 +554,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
                 # again would retain an avoidable second view of the weights.
                 quantizeTransformer=False,
                 extraModelsToQuantize=[],
-                budgets={"*": 360, "transformer": 320, "shape_vae": 480, "conditioner": 360},
+                budgets=budgets,
                 workingVRAM={"transformer": 2500, "shape_vae": 3300, "conditioner": 2500},
                 pinnedMemory=False,
                 asyncTransfers=False,
@@ -534,6 +571,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
         self._shape_pipeline = pipeline
         self._shape_offloader = manager
         self._shape_precision = precision
+        self._shape_memory_profile = memory_profile
         print(f"[Hunyuan3D21] Pipeline ready in {precision.upper()} with MMGP streaming.")
 
     @classmethod
@@ -758,6 +796,7 @@ class Hunyuan3D21LowVRAMGenerator(BaseGenerator):
         self._shape_offloader = None
         self._shape_pipeline = None
         self._shape_precision = None
+        self._shape_memory_profile = None
         trim_process_memory(aggressive=aggressive)
 
     def _preprocess(self, image_bytes: bytes, remove_background: bool) -> Image.Image:

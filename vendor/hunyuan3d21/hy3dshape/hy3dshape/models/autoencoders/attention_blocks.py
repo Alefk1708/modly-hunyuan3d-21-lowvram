@@ -24,6 +24,7 @@
 
 
 import os
+from contextlib import contextmanager
 from typing import Optional, Union, List
 
 import torch
@@ -487,6 +488,24 @@ class CrossAttentionDecoder(nn.Module):
 
     def set_cross_attention_processor(self, processor):
         self.cross_attn_decoder.attn.attention.attn_processor = processor
+
+    @contextmanager
+    def cache_kv(self):
+        """Reuse projected latent keys/values for exactly one volume decode.
+
+        Modified for Modly: the latents are fixed while query chunks change.
+        Keep this inference tensor out of model buffers managed by MMGP, and
+        release it on success, cancellation or error before another mesh.
+        """
+        attn = self.cross_attn_decoder.attn
+        previous_enabled = attn.kv_cache
+        attn.data = None
+        attn.kv_cache = True
+        try:
+            yield
+        finally:
+            attn.data = None
+            attn.kv_cache = previous_enabled
 
     def set_default_cross_attention_processor(self):
         self.cross_attn_decoder.attn.attention.attn_processor = CrossAttentionProcessor

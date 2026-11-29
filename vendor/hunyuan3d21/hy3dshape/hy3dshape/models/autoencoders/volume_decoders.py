@@ -20,6 +20,7 @@
 # LICENSE-HUNYUAN-3D-2.1.txt and Notice.txt.
 
 from typing import Union, Tuple, List, Callable
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -164,6 +165,23 @@ def generate_dense_grid_axes(
 class VanillaVolumeDecoder:
     @torch.no_grad()
     def __call__(
+        self,
+        latents: torch.FloatTensor,
+        geo_decoder: Callable,
+        bounds: Union[Tuple[float], List[float], float] = 1.01,
+        num_chunks: int = 10000,
+        octree_resolution: int = None,
+        enable_pbar: bool = True,
+        **kwargs,
+    ):
+        cache_kv = getattr(geo_decoder, "cache_kv", None)
+        cache = cache_kv() if callable(cache_kv) else nullcontext()
+        with cache:
+            return self._decode(
+                latents, geo_decoder, bounds, num_chunks, octree_resolution, enable_pbar, **kwargs
+            )
+
+    def _decode(
         self,
         latents: torch.FloatTensor,
         geo_decoder: Callable,

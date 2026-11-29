@@ -3,7 +3,7 @@
 Native [Modly](https://github.com/lightningpixel/modly) extension for generating **3D meshes** from an image with the **full Hunyuan Shape 2.1 model (3.3B)** on NVIDIA GPUs with limited VRAM.
 
 - Author and maintainer: **AlefK1708**
-- Version: **0.5.0**
+- Version: **0.6.1**
 - Repository: [AlefK1708/modly-hunyuan3d-21-lowvram](https://github.com/AlefK1708/modly-hunyuan3d-21-lowvram)
 - Model: Hunyuan3D Shape 2.1 Full - this is not Mini, Turbo, or Turbo Mini.
 - Backend: native Modly Python integration; **no ComfyUI, Gradio, or external server is used**.
@@ -25,6 +25,34 @@ Main features:
 - Attempts to release the heavy pipeline and RAM/VRAM caches after every generation, including errors and cancellations.
 
 The extension returns the geometry produced by Hunyuan Shape without automatic polygon reduction. If you want a lower-poly mesh, connect a dedicated mesh optimization node later in the Modly Workflow.
+
+## v0.6.1
+
+The WinPortable RAM/page-file recommendation now produces a warning instead of
+blocking startup. A PC with 16 GB RAM and a smaller page file can attempt
+generation with this optimized loader. The warning reports available RAM and
+recommends INT8 with Low memory mode. This is not a guarantee that inference or
+first-time quantization will fit; CUDA and minimum VRAM checks remain enforced.
+
+## v0.6.0
+
+- Dense reconstruction caches the geometry decoder's projected latent keys and
+  values for one mesh, avoiding repeated projections for every coordinate chunk.
+  The cache is cleared even if decoding fails. At the standard 4096 latent tokens
+  and width 1024, FP16 K/V storage adds about 16 MiB per mesh in flight.
+- MoE inference broadcasts its scatter indices rather than allocating a copy
+  for every feature column. Weights, inference steps and mesh resolution are unchanged.
+- **GPU Memory Mode** defaults to **Low memory**, preserving the previous MMGP
+  budgets. **Balanced** is experimental: it increases block budgets based on free
+  CUDA memory, with activation headroom and fixed upper limits. It may improve
+  speed at the cost of VRAM; return to Low memory if generation runs out of memory.
+  Free-memory estimates do not guarantee that every input will fit.
+- Quantized cache compatibility now uses an explicit loader version instead of
+  hashing the entire adapter. UI, logging and inference-only edits no longer
+  trigger quantization. The switch from v0.5.0 requires one cache rebuild; model
+  weights are reused without another download. Maintainers must increment
+  `CACHE_LOADER_VERSION` when changing loading, namespace filtering or quantization
+  semantics; configuration and runtime versions remain part of the cache key.
 
 ## v0.5.0
 
@@ -76,8 +104,8 @@ The primary target for this build is Windows 10/11 with an NVIDIA GPU and approx
 |---|---:|---:|
 | GPU | NVIDIA CUDA with about **8 GB VRAM** | NVIDIA with 8 GB or more |
 | NVIDIA driver | **576.57** | Current stable driver |
-| Physical RAM | **24 GB** according to the WinPortable reference | 32 GB or more |
-| PC with 16 GB RAM | Large page file on an SSD | 32-48 GB page file |
+| Physical RAM | No fixed startup cutoff; **24 GB** is the WinPortable reference recommendation | 32 GB or more |
+| PC with 16 GB RAM | Can attempt INT8 / Low memory; first-time quantization may exhaust memory | SSD with sufficient page-file capacity; 32-48 GB is a recommendation |
 | Modly Python | 3.10, 3.11, or 3.12 | Python supplied by Modly |
 | Free space for a clean installation | About 20 GB | 30 GB or more |
 
@@ -165,7 +193,7 @@ The operating system may use otherwise-free RAM as a file cache for the persiste
 
 ### RAM is full or the PC becomes unresponsive while loading
 
-- On a 16 GB PC, make sure a 32-48 GB page file is configured on an SSD.
+- On a 16 GB PC, use INT8 and Low memory mode. If system memory is exhausted, consider a 32-48 GB page file on an SSD with sufficient free space; startup does not require that size.
 - Close browsers, games, and other memory-heavy applications.
 - Let the first INT8/FP8 run finish writing its cache; later startup should be faster and have less conversion pressure.
 - Wait for post-generation cleanup before starting another run.
@@ -193,12 +221,20 @@ setup.py
 configs/dit_config_2_1.yaml
 vendor/hunyuan3d21/hy3dshape/...
 tests/test_memory_optimizations.py
+tests/test_runtime_optimizations.py
 LICENSE
 LICENSE-HUNYUAN-3D-2.1.txt
 Notice.txt
 ```
 
 `configs/` and `vendor/` are Shape 2.1 runtime dependencies. The lightweight `tests/` directory is source-only and is not needed during generation. The public ZIP does not contain a `venv`, model weights, caches, Paint code, or diagnostic scripts.
+
+Run regression checks in the installed environment with
+`venv\Scripts\python.exe -m unittest discover -s tests -v` on Windows.
+The runtime tests use small real PyTorch modules and exercise CUDA FP16 and MMGP
+offloading when a GPU is available; they do not download weights. They check
+numerical equivalence and cache lifetime, not full-model throughput or the
+experimental Balanced profile's peak memory on production inputs.
 
 ## Licenses and credits
 

@@ -19,6 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@mock.patch.dict(sys.modules)
 def load_generator_module():
     base_module = types.ModuleType("services.generators.base")
 
@@ -93,6 +94,7 @@ class FakeTensor:
         return FakeTensor(self.array * other)
 
 
+@mock.patch.dict(sys.modules)
 def load_volume_decoder_module():
     torch_module = types.ModuleType("torch")
     torch_module.Tensor = FakeTensor
@@ -167,6 +169,88 @@ class GeneratorMemoryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.module = load_generator_module()
 
+    def test_low_ram_small_pagefile_warns_without_blocking_load(self):
+        torch_module = types.ModuleType("torch")
+        torch_module.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_properties=lambda _index: types.SimpleNamespace(total_memory=8 * 1024**3),
+            get_device_name=lambda _index: "test GPU",
+        )
+        mmgp_module = types.ModuleType("mmgp")
+        mmgp_module.offload = object()
+        psutil_module = types.ModuleType("psutil")
+        psutil_module.virtual_memory = lambda: types.SimpleNamespace(
+            total=int(15.9 * 1024**3), available=7 * 1024**3
+        )
+        injected = {"torch": torch_module, "mmgp": mmgp_module, "psutil": psutil_module}
+        with tempfile.TemporaryDirectory() as directory:
+            for pagefile_gb in (0, 4.2, 32):
+                with self.subTest(pagefile_gb=pagefile_gb):
+                    psutil_module.swap_memory = lambda: types.SimpleNamespace(total=int(pagefile_gb * 1024**3))
+                    gen = self.module.Hunyuan3D21LowVRAMGenerator(Path(directory), Path(directory))
+                    gen.is_downloaded = lambda: True
+                    gen._validate_model_file = lambda: None
+                    with mock.patch.dict(sys.modules, injected), mock.patch("builtins.print") as output:
+                        gen.load()
+                    self.assertTrue(gen._model["ready"])
+                    self.assertIsNone(gen._shape_pipeline)
+                    messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+                    self.assertIn("7.0 GiB available", messages)
+                    self.assertIn("Continuing", messages)
+
+    def test_missing_cuda_or_insufficient_vram_still_blocks_load(self):
+        for cuda_available, vram_gb, message in (
+            (False, 8, "did not detect"),
+            (True, 6, "requires about 8 GB"),
+        ):
+            with self.subTest(cuda=cuda_available, vram=vram_gb):
+                torch_module = types.ModuleType("torch")
+                torch_module.cuda = types.SimpleNamespace(
+                    is_available=lambda: cuda_available,
+                    get_device_properties=lambda _index: types.SimpleNamespace(total_memory=vram_gb * 1024**3),
+                )
+                mmgp_module = types.ModuleType("mmgp")
+                mmgp_module.offload = object()
+                gen = self.module.Hunyuan3D21LowVRAMGenerator(Path("."), Path("."))
+                gen.is_downloaded = lambda: True
+                gen._validate_model_file = lambda: None
+                with mock.patch.dict(sys.modules, {"torch": torch_module, "mmgp": mmgp_module}):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        gen.load()
+                self.assertIsNone(gen._model)
+
+    def test_cache_key_ignores_adapter_text_but_tracks_loader_contract(self):
+        generator_class = self.module.Hunyuan3D21LowVRAMGenerator
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = root / "weights"
+            config = root / "config.yaml"
+            adapter = root / "generator.py"
+            checkpoint.write_bytes(b"weights")
+            config.write_text("model: test", encoding="utf-8")
+            adapter.write_text("# original UI", encoding="utf-8")
+            with mock.patch.object(self.module, "__file__", str(adapter)):
+                before = generator_class._quantized_cache_context(checkpoint, config, "int8")
+                adapter.write_text("# revised UI", encoding="utf-8")
+                self.assertEqual(before, generator_class._quantized_cache_context(checkpoint, config, "int8"))
+                with mock.patch.object(self.module, "CACHE_LOADER_VERSION", 2):
+                    self.assertNotEqual(before, generator_class._quantized_cache_context(checkpoint, config, "int8"))
+                config.write_text("model: changed", encoding="utf-8")
+                self.assertNotEqual(before, generator_class._quantized_cache_context(checkpoint, config, "int8"))
+
+    def test_balanced_budgets_are_opt_in_bounded_and_use_free_memory(self):
+        budgets = self.module.Hunyuan3D21LowVRAMGenerator._mmgp_budgets
+        original = {"*": 360, "transformer": 320, "shape_vae": 480, "conditioner": 360}
+        self.assertEqual(budgets("low_memory", 24000), original)
+        self.assertEqual(budgets("unknown", 24000), original)
+        self.assertEqual(budgets("balanced", 0), original)
+        self.assertEqual(budgets("balanced", 2000), original)
+        high = budgets("balanced", 7400)
+        self.assertEqual(high, {"*": 360, "transformer": 1200, "shape_vae": 960, "conditioner": 720})
+        limited = budgets("balanced", 4500)
+        self.assertLess(limited["transformer"], high["transformer"])
+        self.assertEqual(limited["shape_vae"], original["shape_vae"])
+
     def test_namespace_filter_mutates_private_mapping_without_tensor_copy(self):
         keep = object()
         state = {"model.weight": keep, "vae.weight": object(), "conditioner.weight": object()}
@@ -196,12 +280,13 @@ class GeneratorMemoryTests(unittest.TestCase):
             gen._model = {"ready": True}
             gen._preprocess = lambda *_args: object()
             gen._release_background_remover = lambda: None
-            gen._ensure_shape_pipeline = lambda _precision: None
+            gen._ensure_shape_pipeline = mock.Mock()
             gen._generate_shape = lambda **_kwargs: Mesh()
             gen._release_shape = lambda *, aggressive=True: events.append(f"release:{aggressive}")
             gen._release_generation_memory = lambda: events.append("final-cleanup")
 
-            output = gen.generate(b"image", {}, cancel_event=threading.Event())
+            output = gen.generate(b"image", {"memory_profile": "balanced"}, cancel_event=threading.Event())
+            gen._ensure_shape_pipeline.assert_called_once_with("int8", memory_profile="balanced")
 
         self.assertTrue(output.name.endswith(".glb"))
         self.assertLess(events.index("release:False"), events.index("export"))

@@ -4,7 +4,7 @@
   "type": "model",
   "source": "https://github.com/AlefK1708/modly-hunyuan3d-21-lowvram",
   "description": "Full Hunyuan Shape 2.1 (3.3B, no Mini/Turbo and no Paint), with low-RAM mmap/meta loading, persistent INT8/FP8 cache, streamed mesh reconstruction, and native GLB export in Modly.",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "author": "AlefK1708",
   "vram_gb": 8,
   "generator_class": "Hunyuan3D21LowVRAMGenerator",
@@ -30,6 +30,23 @@
             {"value": "fp16", "label": "FP16 - high RAM usage"}
           ],
           "tooltip": "INT8/FP8 are converted locally once and cached on disk for faster, lower-pressure startup later. FP16 preserves the original weights but relies heavily on the Windows page file."
+        },
+        {
+          "id": "memory_profile",
+          "label": "GPU Memory Mode",
+          "type": "select",
+          "default": "low_memory",
+          "options": [
+            {
+              "value": "low_memory",
+              "label": "Low memory - recommended"
+            },
+            {
+              "value": "balanced",
+              "label": "Balanced - experimental"
+            }
+          ],
+          "tooltip": "Balanced uses larger weight blocks when free VRAM permits, which may reduce transfer overhead. It uses more VRAM and may run out of memory; switch back to Low memory if needed."
         },
         {
           "id": "num_inference_steps",
